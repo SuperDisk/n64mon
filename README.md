@@ -15,7 +15,7 @@ make
 ```
 
 Dependencies are SDL2, SDL2_image, ALSA, and Linux V4L2 headers. Keep
-`n64.png` beside the `n64mon` executable so it can be used as the window and
+`n64.png` and `menu-font.png` beside the `n64mon` executable so it can be used as the window and
 taskbar icon.
 
 ## Run
@@ -50,3 +50,32 @@ input lag. Deinterlacing defaults to auto-detecting the field layout. `240p`
 mode uses phase-stable bob deinterlacing by expanding both fields onto the same
 output line grid. `480i` mode preserves each field's captured line parity, which
 avoids a one-scanline bounce on true interlaced material.
+
+## Choosing a capture source
+
+Right-click the video and click a capture device. The menu marks the current
+source with `>` and refreshes the device list each time it opens. Click outside
+or press Escape to dismiss it. A failed switch leaves the previous source active.
+The Elgato remains the default; source selection lasts for the current run.
+
+The MacroSilicon MS2109 HDMI card appears as **HDMI - MacroSilicon USB Video**.
+It uses 1920x1080 MJPEG at a requested 60 fps, a 16:9 display, progressive frames,
+and its PipeWire audio input. Actual frame delivery depends on the card and signal.
+The Elgato keeps the existing composite capture and deinterlacing settings.
+Other V4L2 capture devices are listed too, with video-only 1280x720 presets.
+Metadata-only device nodes are excluded.
+
+To start directly with the HDMI card, use its stable device path:
+
+```sh
+./n64mon --video /dev/v4l/by-id/usb-MACROSILICON_USB_Video-video-index0
+```
+
+Explicit width, height, frame rate, aspect, and audio input options override the
+HDMI startup preset. `--no-audio` applies to every source. HDMI audio requires
+PipeWire, `pw-loopback`, and the card's enabled input profile.
+
+Presentation requests VSync to prevent display tearing and leaves the X11
+compositor enabled. Capture still drains stale buffers and displays the newest
+frame. VSync may add up to one display refresh interval of latency; the startup
+log reports whether the renderer supports it.

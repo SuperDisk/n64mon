@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <glob.h>
 #include <limits.h>
 #include <linux/videodev2.h>
 #include <pthread.h>
@@ -44,6 +45,7 @@ struct config {
     const char *video_dev;
     const char *audio_in;
     const char *audio_out;
+    const char *pulse_source;
     int width;
     int height;
     unsigned fps_num;
@@ -64,6 +66,7 @@ struct config {
 struct mmap_buffer {
     void *start;
     size_t length;
+    size_t used;
 };
 
 struct video_state {
@@ -73,6 +76,8 @@ struct video_state {
     int width;
     int height;
     int bytes_per_line;
+    uint32_t pixel_format;
+    bool progressive;
 };
 
 struct deinterlace_state {
@@ -282,6 +287,7 @@ static void usage(const char *argv0)
             "the default input temporarily disables its PipeWire card for exclusive capture\n"
             "use --audio-in pulse for the shared PipeWire loopback path\n"
             "\n"
+            "right-click: choose capture source; Escape closes the menu\n"
             "keys: q or Escape quits, f toggles fullscreen\n",
             argv0);
 }
@@ -625,7 +631,16 @@ static int video_open(struct video_state *v, const struct config *cfg)
     fmt.fmt.pix.width = (unsigned)cfg->width;
     fmt.fmt.pix.height = (unsigned)cfg->height;
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-    fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
+    bool analog = strcmp((char *)cap.driver, "cx231xx") == 0;
+    if (!analog) {
+        struct v4l2_fmtdesc desc = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+        while (xioctl(v->fd, VIDIOC_ENUM_FMT, &desc) == 0) {
+            if (desc.pixelformat == V4L2_PIX_FMT_MJPEG)
+                fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+            desc.index++;
+        }
+    }
+    fmt.fmt.pix.field = analog ? V4L2_FIELD_INTERLACED : V4L2_FIELD_ANY;
 
     if (xioctl(v->fd, VIDIOC_S_FMT, &fmt) == -1) {
         fprintf(stderr, "VIDIOC_S_FMT %dx%d YUYV: %s\n", cfg->width, cfg->height,
@@ -633,7 +648,8 @@ static int video_open(struct video_state *v, const struct config *cfg)
         return -1;
     }
 
-    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
+    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV &&
+        fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG) {
         char fourcc[5] = {
             (char)(fmt.fmt.pix.pixelformat & 0xff),
             (char)((fmt.fmt.pix.pixelformat >> 8) & 0xff),
@@ -646,6 +662,8 @@ static int video_open(struct video_state *v, const struct config *cfg)
         return -1;
     }
 
+    v->pixel_format = fmt.fmt.pix.pixelformat;
+    v->progressive = fmt.fmt.pix.field == V4L2_FIELD_NONE;
     v->width = (int)fmt.fmt.pix.width;
     v->height = (int)fmt.fmt.pix.height;
     v->bytes_per_line = (int)fmt.fmt.pix.bytesperline;
@@ -717,8 +735,9 @@ static int video_open(struct video_state *v, const struct config *cfg)
         return -1;
     }
 
-    fprintf(stderr, "video: %s %dx%d YUYV, pitch %d\n", cfg->video_dev, v->width,
-            v->height, v->bytes_per_line);
+    fprintf(stderr, "video: %s %dx%d %s%s, pitch %d\n", cfg->video_dev, v->width,
+            v->height, v->pixel_format == V4L2_PIX_FMT_MJPEG ? "MJPEG" : "YUYV",
+            v->progressive ? " progressive" : " interlaced", v->bytes_per_line);
     return 0;
 }
 
@@ -738,6 +757,7 @@ static int video_dequeue_buffer(struct video_state *v, int *index)
         return -1;
     }
 
+    v->buffers[buf.index].used = buf.bytesused;
     *index = (int)buf.index;
     return 1;
 }
@@ -759,6 +779,12 @@ static int video_drain_newest(struct video_state *v, int *index, unsigned *dropp
             return -1;
         }
 
+        if (v->pixel_format == V4L2_PIX_FMT_MJPEG && v->buffers[idx].used <= 4) {
+            /* Some USB cards emit empty JPEG markers between real frames. */
+            if (video_queue_buffer(v, idx) == -1)
+                return -1;
+            continue;
+        }
         if (latest >= 0) {
             if (video_queue_buffer(v, latest) == -1) {
                 video_queue_buffer(v, idx);
@@ -940,23 +966,40 @@ static int render_field(SDL_Renderer *renderer, SDL_Texture *texture,
                         double aspect)
 {
     const uint8_t *src = video->buffers[buffer_index].start;
-    bob_deinterlace_yuyv_field(src, video->bytes_per_line, scratch, video->width,
-                               video->height, field, mode);
-
-    if (SDL_UpdateTexture(texture, NULL, scratch, video->width * 2) != 0) {
-        fprintf(stderr, "SDL_UpdateTexture: %s\n", SDL_GetError());
-        return -1;
+    if (video->pixel_format == V4L2_PIX_FMT_MJPEG) {
+        size_t used = video->buffers[buffer_index].used;
+        if (!used || used > video->buffers[buffer_index].length || used > INT_MAX)
+            return 1;
+        SDL_RWops *rw = SDL_RWFromConstMem(src, (int)used);
+        SDL_Surface *image = rw ? IMG_Load_RW(rw, 1) : NULL;
+        if (!image)
+            return 1; /* Skip a corrupt frame; keep the capture running. */
+        SDL_Surface *rgba = SDL_ConvertSurfaceFormat(image, SDL_PIXELFORMAT_ARGB8888, 0);
+        SDL_FreeSurface(image);
+        if (!rgba)
+            return -1;
+        if (rgba->w != video->width || rgba->h != video->height) {
+            SDL_FreeSurface(rgba);
+            return 1;
+        }
+        int result = SDL_UpdateTexture(texture, NULL, rgba->pixels, rgba->pitch);
+        SDL_FreeSurface(rgba);
+        if (result != 0)
+            return -1;
+    } else {
+        if (video->progressive) {
+            if (SDL_UpdateTexture(texture, NULL, src, video->bytes_per_line) != 0)
+                return -1;
+        } else {
+            bob_deinterlace_yuyv_field(src, video->bytes_per_line, scratch, video->width,
+                                      video->height, field, mode);
+            if (SDL_UpdateTexture(texture, NULL, scratch, video->width * 2) != 0)
+                return -1;
+        }
     }
 
-    int win_w = 0;
-    int win_h = 0;
-    SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
-    SDL_Rect dst = centered_aspect_rect(win_w, win_h, aspect);
-
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-    SDL_RenderClear(renderer);
-    SDL_RenderCopy(renderer, texture, NULL, &dst);
-    SDL_RenderPresent(renderer);
+    (void)renderer;
+    (void)aspect;
     return 0;
 }
 
@@ -1348,7 +1391,7 @@ static int audio_start(struct audio_state *state, const struct config *cfg)
      * drift inside a single graph.
      */
     if (strcmp(state->capture_name, "pulse") == 0) {
-        const char *source = getenv("PULSE_SOURCE");
+        const char *source = cfg->pulse_source ? cfg->pulse_source : getenv("PULSE_SOURCE");
         char channels[16];
         snprintf(channels, sizeof(channels), "%u", state->channels);
 
@@ -1429,6 +1472,8 @@ static void audio_stop(struct audio_state *state)
     state->started = false;
 }
 
+#include "source-menu.h"
+
 int main(int argc, char **argv)
 {
     struct config cfg = {
@@ -1455,6 +1500,31 @@ int main(int argc, char **argv)
     int arg_status = parse_args(argc, argv, &cfg);
     if (arg_status != 0)
         return arg_status > 0 ? 0 : 2;
+
+    struct config original = cfg;
+    struct source_menu startup_sources = {0};
+    menu_scan(&startup_sources);
+    for (int i = 0; i < startup_sources.count; i++) {
+        char requested[PATH_MAX], found[PATH_MAX];
+        if (realpath(cfg.video_dev, requested) && realpath(startup_sources.items[i].path, found) &&
+            strcmp(requested, found) == 0 && !startup_sources.items[i].analog) {
+            struct config preset = source_config(&startup_sources.items[i], &original);
+            bool width_set = false, height_set = false, fps_set = false, aspect_set = false, audio_set = false;
+            for (int j = 1; j < argc; j++) {
+                if (strncmp(argv[j], "--width", 7) == 0) width_set = true;
+                if (strncmp(argv[j], "--height", 8) == 0) height_set = true;
+                if (strncmp(argv[j], "--fps", 5) == 0) fps_set = true;
+                if (strncmp(argv[j], "--aspect", 8) == 0) aspect_set = true;
+                if (strncmp(argv[j], "--audio-in", 10) == 0) audio_set = true;
+            }
+            if (!width_set) cfg.width = preset.width;
+            if (!height_set) cfg.height = preset.height;
+            if (!fps_set) { cfg.fps_num = preset.fps_num; cfg.fps_den = preset.fps_den; }
+            if (!aspect_set) cfg.display_aspect = (double)cfg.width / cfg.height;
+            if (!audio_set) { cfg.audio_in = preset.audio_in; cfg.pulse_source = preset.pulse_source; cfg.no_audio = preset.no_audio; }
+            break;
+        }
+    }
 
     if (!cfg.no_audio && strcmp(cfg.audio_in, "pulse") == 0 &&
         getenv("PULSE_SOURCE") == NULL) {
@@ -1484,9 +1554,9 @@ int main(int argc, char **argv)
     if (!cfg.no_audio)
         audio_start(&audio, &cfg);
 
-    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-    SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "1");
+    SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
     SDL_SetHint(SDL_HINT_APP_NAME, "n64mon");
     SDL_SetHint("SDL_VIDEO_X11_WMCLASS", "n64mon");
     SDL_SetHint("SDL_VIDEO_WAYLAND_WMCLASS", "n64mon");
@@ -1522,10 +1592,18 @@ int main(int argc, char **argv)
     set_window_icon(window);
 
     SDL_Renderer *renderer =
-        SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+        SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer) {
-        fprintf(stderr, "warning: accelerated renderer failed: %s\n", SDL_GetError());
-        renderer = SDL_CreateRenderer(window, -1, 0);
+        fprintf(stderr, "warning: VSync renderer failed: %s\n", SDL_GetError());
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+        if (!renderer)
+            renderer = SDL_CreateRenderer(window, -1, 0);
+    }
+    if (renderer) {
+        SDL_RendererInfo info;
+        if (SDL_GetRendererInfo(renderer, &info) == 0)
+            fprintf(stderr, "display: %s, VSync %s\n", info.name,
+                    info.flags & SDL_RENDERER_PRESENTVSYNC ? "enabled" : "unavailable");
     }
     if (!renderer) {
         fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
@@ -1536,7 +1614,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    SDL_Texture *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_YUY2,
+    SDL_Texture *texture = SDL_CreateTexture(renderer, video.pixel_format == V4L2_PIX_FMT_MJPEG ?
+                                            SDL_PIXELFORMAT_ARGB8888 : SDL_PIXELFORMAT_YUY2,
                                             SDL_TEXTUREACCESS_STREAMING,
                                             video.width, video.height);
     if (!texture) {
@@ -1561,7 +1640,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const uint64_t field_interval_ns =
+    char active_path[PATH_MAX];
+    snprintf(active_path, sizeof(active_path), "%s", cfg.video_dev);
+    cfg.video_dev = active_path;
+    struct source_menu menu = {.font = menu_font(renderer)};
+    bool have_frame = false;
+
+    uint64_t field_interval_ns =
         (uint64_t)((long double)cfg.fps_den * 1000000000.0L /
                    ((long double)cfg.fps_num * 2.0L));
 
@@ -1580,9 +1665,38 @@ int main(int argc, char **argv)
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
                 g_stop = 1;
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_RIGHT) {
+                if (menu.font) menu_open(&menu, window, ev.button.x, ev.button.y);
+                else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Source menu", "Could not load menu-font.png beside n64mon.", window);
+            } else if (ev.type == SDL_MOUSEMOTION && menu.open) {
+                menu.hover = menu_hit(&menu, ev.motion.x, ev.motion.y);
+            } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                menu.open = false;
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN && menu.open) {
+                int selected = menu_hit(&menu, ev.button.x, ev.button.y);
+                menu.open = false;
+                if (ev.button.button == SDL_BUTTON_LEFT && selected >= 0 &&
+                    strcmp(menu.items[selected].path, cfg.video_dev) != 0) {
+                    if (pending >= 0) { video_queue_buffer(&video, pending); pending = -1; }
+                    if (switch_source(&menu.items[selected], &cfg, &original, &video,
+                                      &audio, renderer, &texture, &scratch, active_path) < 0) {
+                        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Capture source",
+                            "Could not open this source. The previous source is still selected. See the terminal for details.", window);
+                    } else {
+                        have_frame = false;
+                        field_step = 0; next_field_due = 0; next_audio_restart = 0;
+                        field_interval_ns = (uint64_t)((long double)cfg.fps_den * 1000000000.0L / ((long double)cfg.fps_num * 2.0L));
+                        deinterlace_state_init(&deinterlace, cfg.deinterlace_mode);
+                        char title[180];
+                        snprintf(title, sizeof(title), "n64 - %s", menu.items[selected].label);
+                        SDL_SetWindowTitle(window, title);
+                    }
+                }
             } else if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode key = ev.key.keysym.sym;
-                if (key == SDLK_ESCAPE || key == SDLK_q) {
+                if (key == SDLK_ESCAPE && menu.open) {
+                    menu.open = false;
+                } else if (key == SDLK_ESCAPE || key == SDLK_q) {
                     g_stop = 1;
                 } else if (key == SDLK_f) {
                     Uint32 flags = SDL_GetWindowFlags(window);
@@ -1644,7 +1758,8 @@ int main(int argc, char **argv)
                 if (pending >= 0)
                     video_queue_buffer(&video, pending);
                 pending = newest;
-                deinterlace_state_update(&deinterlace, &video, pending);
+                if (!video.progressive)
+                    deinterlace_state_update(&deinterlace, &video, pending);
                 field_step = 0;
                 next_field_due = now_ns();
             }
@@ -1653,18 +1768,33 @@ int main(int argc, char **argv)
         t = now_ns();
         if (pending >= 0 && t >= next_field_due) {
             int field = field_step == 0 ? cfg.first_field : 1 - cfg.first_field;
-            if (render_field(renderer, texture, scratch, &video, pending, field,
-                             deinterlace.active, cfg.display_aspect) == -1) {
+            int rendered = render_field(renderer, texture, scratch, &video, pending, field,
+                                        deinterlace.active, cfg.display_aspect);
+            if (rendered == -1)
                 break;
-            }
-
+            if (rendered == 0)
+                have_frame = true;
             field_step++;
             next_field_due += field_interval_ns;
-            if (field_step >= 2) {
+            if (video.progressive || field_step >= 2) {
                 video_queue_buffer(&video, pending);
                 pending = -1;
             }
         }
+
+        int output_w, output_h, logical_w, logical_h;
+        SDL_GetRendererOutputSize(renderer, &output_w, &output_h);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        if (have_frame) {
+            SDL_Rect dst = centered_aspect_rect(output_w, output_h, cfg.display_aspect);
+            SDL_RenderCopy(renderer, texture, NULL, &dst);
+        }
+        SDL_GetWindowSize(window, &logical_w, &logical_h);
+        SDL_RenderSetScale(renderer, (float)output_w / logical_w, (float)output_h / logical_h);
+        menu_draw(&menu, renderer, cfg.video_dev);
+        SDL_RenderSetScale(renderer, 1, 1);
+        SDL_RenderPresent(renderer);
 
         t = now_ns();
         if (t >= next_stats) {
@@ -1679,6 +1809,7 @@ int main(int argc, char **argv)
     if (pending >= 0)
         video_queue_buffer(&video, pending);
 
+    SDL_DestroyTexture(menu.font);
     free(scratch);
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
