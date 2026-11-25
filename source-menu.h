@@ -33,7 +33,9 @@ static SDL_Texture *menu_font(SDL_Renderer *r)
     char filename[PATH_MAX];
     if (snprintf(filename, sizeof(filename), "%s/menu-font.png", path) >= (int)sizeof(filename))
         return NULL;
-    return IMG_LoadTexture(r, filename);
+    SDL_Texture *font = IMG_LoadTexture(r, filename);
+    if (font) SDL_SetTextureScaleMode(font, SDL_ScaleModeNearest);
+    return font;
 }
 
 static void menu_scan(struct source_menu *menu)
@@ -75,7 +77,7 @@ static void menu_open(struct source_menu *menu, SDL_Window *window, int x, int y
     int w, h;
     SDL_GetWindowSize(window, &w, &h);
     menu->rect.w = w < 570 ? w : 570;
-    menu->rect.h = (menu->count + 1) * 30 + 8;
+    menu->rect.h = (menu->count + 2) * 30 + 8;
     menu->rect.x = x + menu->rect.w > w ? w - menu->rect.w : x;
     menu->rect.y = y + menu->rect.h > h ? h - menu->rect.h : y;
     if (menu->rect.y < 0) menu->rect.y = 0;
@@ -87,7 +89,7 @@ static int menu_hit(const struct source_menu *menu, int x, int y)
 {
     if (x < menu->rect.x || x >= menu->rect.x + menu->rect.w) return -1;
     int row = (y - menu->rect.y - 34) / 30;
-    if (y < menu->rect.y + 34 || row >= menu->count) return -1;
+    if (y < menu->rect.y + 34 || row > menu->count) return -1;
     return row;
 }
 
@@ -98,11 +100,16 @@ static void menu_draw(struct source_menu *menu, SDL_Renderer *r, const char *act
     SDL_RenderFillRect(r, &menu->rect);
     menu_text(r, menu->font, menu->rect.x + 12, menu->rect.y + 6,
               menu->count ? "Capture source" : "No capture devices found", menu->rect.w / 10 - 2);
-    for (int i = 0; i < menu->count; i++) {
+    for (int i = 0; i <= menu->count; i++) {
         SDL_Rect row = {menu->rect.x + 4, menu->rect.y + 34 + i * 30, menu->rect.w - 8, 30};
         if (i == menu->hover) {
             SDL_SetRenderDrawColor(r, 58, 80, 116, 255);
             SDL_RenderFillRect(r, &row);
+        }
+        if (i == menu->count) {
+            menu_text(r, menu->font, row.x + 24, row.y + 3,
+                      record_active() ? "Stop recording (R)" : "Start recording (R)", (row.w - 28) / 10);
+            continue;
         }
         menu_text(r, menu->font, row.x + 4, row.y + 3,
                   strcmp(active, menu->items[i].path) == 0 ? ">" : " ", 1);

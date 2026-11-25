@@ -1,3 +1,4 @@
 n64mon
 *.txt
 cx231*
+/tests/recording-smoke

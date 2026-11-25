@@ -247,6 +247,8 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#include "recording.h"
+
 static int xioctl(int fd, unsigned long request, void *arg)
 {
     int r;
@@ -261,10 +263,10 @@ static void usage(const char *argv0)
     fprintf(stderr,
             "usage: %s [options]\n"
             "\n"
-            "video defaults match ../n64mon.sh: /dev/video4, 720x480, YUYV, NTSC, 30000/1001 fps\n"
+            "video defaults: detected Elgato, 720x480, YUYV, NTSC, 30000/1001 fps\n"
             "\n"
             "options:\n"
-            "  --video DEV             V4L2 video device (default: /dev/video4)\n"
+            "  --video DEV             V4L2 video device (default: detected Elgato)\n"
             "  --width N               capture width (default: 720)\n"
             "  --height N              capture height (default: 480)\n"
             "  --fps NUM/DEN           capture frame rate (default: 30000/1001)\n"
@@ -287,8 +289,8 @@ static void usage(const char *argv0)
             "the default input temporarily disables its PipeWire card for exclusive capture\n"
             "use --audio-in pulse for the shared PipeWire loopback path\n"
             "\n"
-            "right-click: choose capture source; Escape closes the menu\n"
-            "keys: q or Escape quits, f toggles fullscreen\n",
+            "right-click: choose capture source or start/stop recording; Escape closes the menu\n"
+            "keys: q or Escape quits, f toggles fullscreen, r toggles MP4 recording\n",
             argv0);
 }
 
@@ -983,6 +985,8 @@ static int render_field(SDL_Renderer *renderer, SDL_Texture *texture,
             return 1;
         }
         int result = SDL_UpdateTexture(texture, NULL, rgba->pixels, rgba->pitch);
+        if (result == 0) record_submit(rgba->pixels, rgba->pitch, rgba->h,
+                                       AV_PIX_FMT_BGRA, 0, now_ns());
         SDL_FreeSurface(rgba);
         if (result != 0)
             return -1;
@@ -990,11 +994,13 @@ static int render_field(SDL_Renderer *renderer, SDL_Texture *texture,
         if (video->progressive) {
             if (SDL_UpdateTexture(texture, NULL, src, video->bytes_per_line) != 0)
                 return -1;
+            record_submit(src, video->bytes_per_line, video->height, AV_PIX_FMT_YUYV422, 0, now_ns());
         } else {
             bob_deinterlace_yuyv_field(src, video->bytes_per_line, scratch, video->width,
                                       video->height, field, mode);
             if (SDL_UpdateTexture(texture, NULL, scratch, video->width * 2) != 0)
                 return -1;
+            record_submit(scratch, video->width * 2, video->height, AV_PIX_FMT_YUYV422, 0, now_ns());
         }
     }
 
@@ -1341,7 +1347,14 @@ static void *audio_thread_main(void *arg)
         if (r == 0)
             continue;
 
+        uint64_t audio_stamp = now_ns();
+        snd_pcm_sframes_t capture_delay = 0;
+        uint64_t audio_duration = (uint64_t)r * 1000000000ull / capture_rate;
+        if (snd_pcm_delay(capture, &capture_delay) >= 0 && capture_delay > 0)
+            audio_duration += (uint64_t)capture_delay * 1000000000ull / capture_rate;
         noise_gate_process(&gate, (int16_t *)buf, r, state->channels);
+        record_submit(buf, (int)(r * frame_bytes), 1, AV_PIX_FMT_NONE, (int)r,
+                      audio_stamp > audio_duration ? audio_stamp - audio_duration : 0);
 
         snd_pcm_sframes_t delay = 0;
         if (max_playback_delay > 0 && snd_pcm_delay(playback, &delay) == 0 &&
@@ -1477,7 +1490,7 @@ static void audio_stop(struct audio_state *state)
 int main(int argc, char **argv)
 {
     struct config cfg = {
-        .video_dev = "/dev/video4",
+        .video_dev = NULL,
         .audio_in = DEFAULT_AUDIO_CAPTURE,
         .audio_out = "default",
         .width = 720,
@@ -1504,6 +1517,18 @@ int main(int argc, char **argv)
     struct config original = cfg;
     struct source_menu startup_sources = {0};
     menu_scan(&startup_sources);
+    if (!cfg.video_dev) {
+        for (int i = 0; i < startup_sources.count; i++) {
+            if (startup_sources.items[i].analog) {
+                cfg.video_dev = startup_sources.items[i].path;
+                break;
+            }
+        }
+        if (!cfg.video_dev) {
+            fprintf(stderr, "Elgato capture device not found. Connect it or choose a device with --video.\n");
+            return 1;
+        }
+    }
     for (int i = 0; i < startup_sources.count; i++) {
         char requested[PATH_MAX], found[PATH_MAX];
         if (realpath(cfg.video_dev, requested) && realpath(startup_sources.items[i].path, found) &&
@@ -1554,7 +1579,7 @@ int main(int argc, char **argv)
     if (!cfg.no_audio)
         audio_start(&audio, &cfg);
 
-    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
     SDL_SetHint(SDL_HINT_APP_NAME, "n64mon");
@@ -1592,18 +1617,16 @@ int main(int argc, char **argv)
     set_window_icon(window);
 
     SDL_Renderer *renderer =
-        SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) {
-        fprintf(stderr, "warning: VSync renderer failed: %s\n", SDL_GetError());
-        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
-        if (!renderer)
-            renderer = SDL_CreateRenderer(window, -1, 0);
+        fprintf(stderr, "warning: accelerated renderer failed: %s\n", SDL_GetError());
+        renderer = SDL_CreateRenderer(window, -1, 0);
     }
     if (renderer) {
         SDL_RendererInfo info;
         if (SDL_GetRendererInfo(renderer, &info) == 0)
             fprintf(stderr, "display: %s, VSync %s\n", info.name,
-                    info.flags & SDL_RENDERER_PRESENTVSYNC ? "enabled" : "unavailable");
+                    info.flags & SDL_RENDERER_PRESENTVSYNC ? "enabled" : "off");
     }
     if (!renderer) {
         fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
@@ -1641,7 +1664,8 @@ int main(int argc, char **argv)
     }
 
     char active_path[PATH_MAX];
-    snprintf(active_path, sizeof(active_path), "%s", cfg.video_dev);
+    if (!realpath(cfg.video_dev, active_path))
+        snprintf(active_path, sizeof(active_path), "%s", cfg.video_dev);
     cfg.video_dev = active_path;
     struct source_menu menu = {.font = menu_font(renderer)};
     bool have_frame = false;
@@ -1675,8 +1699,12 @@ int main(int argc, char **argv)
             } else if (ev.type == SDL_MOUSEBUTTONDOWN && menu.open) {
                 int selected = menu_hit(&menu, ev.button.x, ev.button.y);
                 menu.open = false;
-                if (ev.button.button == SDL_BUTTON_LEFT && selected >= 0 &&
+                if (ev.button.button == SDL_BUTTON_LEFT && selected == menu.count) {
+                    record_toggle(window, &cfg, &video);
+                } else if (ev.button.button == SDL_BUTTON_LEFT && selected >= 0 &&
                     strcmp(menu.items[selected].path, cfg.video_dev) != 0) {
+                    if (record_active() && !record_stop())
+                        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recording stopped", rec.error, window);
                     if (pending >= 0) { video_queue_buffer(&video, pending); pending = -1; }
                     if (switch_source(&menu.items[selected], &cfg, &original, &video,
                                       &audio, renderer, &texture, &scratch, active_path) < 0) {
@@ -1698,6 +1726,8 @@ int main(int argc, char **argv)
                     menu.open = false;
                 } else if (key == SDLK_ESCAPE || key == SDLK_q) {
                     g_stop = 1;
+                } else if (key == SDLK_r && !ev.key.repeat) {
+                    record_toggle(window, &cfg, &video);
                 } else if (key == SDLK_f) {
                     Uint32 flags = SDL_GetWindowFlags(window);
                     bool is_fullscreen = (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
@@ -1708,6 +1738,13 @@ int main(int argc, char **argv)
             }
         }
 
+        pthread_mutex_lock(&rec.lock);
+        bool recording_failed = rec.active && rec.failed;
+        pthread_mutex_unlock(&rec.lock);
+        if (recording_failed) {
+            record_stop();
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recording stopped", rec.error, window);
+        }
         if (!cfg.no_audio) {
             uint64_t audio_now = now_ns();
             if (audio.started && !audio_is_running(&audio)) {
@@ -1792,6 +1829,15 @@ int main(int argc, char **argv)
         }
         SDL_GetWindowSize(window, &logical_w, &logical_h);
         SDL_RenderSetScale(renderer, (float)output_w / logical_w, (float)output_h / logical_h);
+        if (record_active()) {
+            unsigned elapsed = (unsigned)((now_ns() - rec.start) / 1000000000ull);
+            char status[80];
+            snprintf(status, sizeof(status), "REC %02u:%02u:%02u", elapsed / 3600, elapsed / 60 % 60, elapsed % 60);
+            SDL_Rect badge = {8, 8, 164, 28};
+            SDL_SetRenderDrawColor(renderer, 140, 15, 20, 255);
+            SDL_RenderFillRect(renderer, &badge);
+            if (menu.font) menu_text(renderer, menu.font, 14, 12, status, 15);
+        }
         menu_draw(&menu, renderer, cfg.video_dev);
         SDL_RenderSetScale(renderer, 1, 1);
         SDL_RenderPresent(renderer);
@@ -1809,6 +1855,8 @@ int main(int argc, char **argv)
     if (pending >= 0)
         video_queue_buffer(&video, pending);
 
+    if (record_active() && !record_stop())
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Recording stopped", rec.error, window);
     SDL_DestroyTexture(menu.font);
     free(scratch);
     SDL_DestroyTexture(texture);

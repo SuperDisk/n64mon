@@ -14,7 +14,9 @@ separate `ffplay` processes.
 make
 ```
 
-Dependencies are SDL2, SDL2_image, ALSA, and Linux V4L2 headers. Keep
+Dependencies are SDL2, SDL2_image, ALSA, Linux V4L2 headers, and FFmpeg
+libavformat/libavcodec/libavutil/libswscale development libraries. Recording
+requires the libx264 and AAC encoders. Keep
 `n64.png` and `menu-font.png` beside the `n64mon` executable so it can be used as the window and
 taskbar icon.
 
@@ -26,9 +28,9 @@ taskbar icon.
 
 Defaults match the old script:
 
-- video: `/dev/video4`
+- video: automatically detected Elgato (`cx231xx`), independent of `/dev/videoN` numbering
 - format: 720x480 YUYV, NTSC, 30000/1001 fps
-- audio capture: `plughw:1,0`
+- audio capture: `plughw:CARD=Cx231xxAudio,DEV=0`
 - audio playback: `default`
 
 Useful options:
@@ -75,7 +77,39 @@ Explicit width, height, frame rate, aspect, and audio input options override the
 HDMI startup preset. `--no-audio` applies to every source. HDMI audio requires
 PipeWire, `pw-loopback`, and the card's enabled input profile.
 
-Presentation requests VSync to prevent display tearing and leaves the X11
-compositor enabled. Capture still drains stale buffers and displays the newest
-frame. VSync may add up to one display refresh interval of latency; the startup
-log reports whether the renderer supports it.
+Presentation runs with VSync off so each field is shown at its capture time;
+blocking on the display's refresh makes the field pacing judder. The X11
+compositor is left enabled. Capture still drains stale buffers and displays the
+newest frame. Set `SDL_RENDER_VSYNC=1` to force VSync on; the startup log
+reports which mode the renderer is in.
+
+## Recording
+
+Press **R**, or right-click and choose **Start recording (R)**, to save video
+while continuing to watch and play. Press R again to finish the file. A red
+REC badge shows elapsed time; menus and the badge are excluded from the file.
+Recordings go to `~/Videos/n64-YYYY-MM-DD_HHMMSS-NNN.mp4`; existing files are
+never overwritten. Switching capture sources or exiting finishes the recording.
+
+The file uses H.264 video (CRF 20, ultrafast preset) and 192 kbit/s AAC audio.
+It preserves the capture resolution, display aspect ratio, and the preview's
+deinterlacing. Frame timestamps follow the live preview, so dropped preview
+frames produce variable frame timing rather than slowing the recording down.
+With `--no-audio`, files contain only video. The Elgato recording uses the same
+noise-gated audio as playback. HDMI playback stays on native PipeWire loopback;
+recording opens a separate shared capture stream for that specific HDMI source.
+
+Encoding and disk writes run on a separate thread with a 64 MiB queue. If it
+cannot keep up or a write fails, recording stops with an error instead of
+blocking the preview. Fragmented MP4 makes completed fragments readable even
+if recording is interrupted; normal stopping flushes encoders and closes the file.
+
+Startup searches for the Elgato and reports an error if it is absent. Use
+`--video DEVICE` to start on another card explicitly.
+
+The menu font is a 16-column atlas of ASCII 32–127 in 10×20 cells. Glyphs must
+fit inside each cell, otherwise adjacent letters leak into the text.
+
+For a hardware-independent encoder smoke check, run `make check`. It generates
+short synthetic audio/video and video-only recordings in a temporary directory,
+checks their streams and timing with ffprobe, and decodes them with ffmpeg.
