@@ -28,6 +28,8 @@
 #include <SDL_image.h>
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+#define VIDEO_BLACK 16
+#define VIDEO_WHITE 235
 #define DEFAULT_AUDIO_CAPTURE "plughw:CARD=Cx231xxAudio,DEV=0"
 #define DEFAULT_PULSE_CARD                                                     \
     "alsa_card.usb-Elgato_Video_Capture_PY13I1A02586-01"
@@ -52,6 +54,8 @@ struct config {
     unsigned fps_den;
     int first_field;
     enum deinterlace_mode deinterlace_mode;
+    bool ntsc_j;
+    unsigned luma_black;
     double display_aspect;
     double window_scale;
     bool fullscreen;
@@ -78,6 +82,8 @@ struct video_state {
     int bytes_per_line;
     uint32_t pixel_format;
     bool progressive;
+    bool remap_luma;
+    uint8_t luma_map[256];
 };
 
 struct deinterlace_state {
@@ -267,6 +273,8 @@ static void usage(const char *argv0)
             "\n"
             "options:\n"
             "  --video DEV             V4L2 video device (default: detected Elgato)\n"
+            "  --ntsc-j                request Japanese NTSC on the Elgato\n"
+            "  --luma-black N          Elgato preview black point, input Y code (default: 16)\n"
             "  --width N               capture width (default: 720)\n"
             "  --height N              capture height (default: 480)\n"
             "  --fps NUM/DEN           capture frame rate (default: 30000/1001)\n"
@@ -411,6 +419,8 @@ static int parse_args(int argc, char **argv, struct config *cfg)
 {
     enum {
         OPT_VIDEO = 1000,
+        OPT_NTSC_J,
+        OPT_LUMA_BLACK,
         OPT_WIDTH,
         OPT_HEIGHT,
         OPT_FPS,
@@ -430,6 +440,8 @@ static int parse_args(int argc, char **argv, struct config *cfg)
 
     static const struct option options[] = {
         {"video", required_argument, NULL, OPT_VIDEO},
+        {"ntsc-j", no_argument, NULL, OPT_NTSC_J},
+        {"luma-black", required_argument, NULL, OPT_LUMA_BLACK},
         {"width", required_argument, NULL, OPT_WIDTH},
         {"height", required_argument, NULL, OPT_HEIGHT},
         {"fps", required_argument, NULL, OPT_FPS},
@@ -457,6 +469,16 @@ static int parse_args(int argc, char **argv, struct config *cfg)
         switch (c) {
         case OPT_VIDEO:
             cfg->video_dev = optarg;
+            break;
+        case OPT_NTSC_J:
+            cfg->ntsc_j = true;
+            break;
+        case OPT_LUMA_BLACK:
+            if (!parse_unsigned(optarg, &u) || u >= VIDEO_WHITE) {
+                fprintf(stderr, "invalid --luma-black: %s (expected 0-234)\n", optarg);
+                return -1;
+            }
+            cfg->luma_black = u;
             break;
         case OPT_WIDTH:
             if (!parse_int(optarg, &i)) {
@@ -621,10 +643,15 @@ static int video_open(struct video_state *v, const struct config *cfg)
         return -1;
     }
 
-    v4l2_std_id std = V4L2_STD_NTSC;
-    if (xioctl(v->fd, VIDIOC_S_STD, &std) == -1 && errno != ENOTTY &&
-        errno != EINVAL) {
-        fprintf(stderr, "warning: VIDIOC_S_STD NTSC failed: %s\n", strerror(errno));
+    bool analog = strcmp((char *)cap.driver, "cx231xx") == 0;
+    bool ntsc_j = analog && cfg->ntsc_j;
+    v4l2_std_id std = ntsc_j ? V4L2_STD_NTSC_M_JP : V4L2_STD_NTSC;
+    if (xioctl(v->fd, VIDIOC_S_STD, &std) == -1) {
+        if (ntsc_j || (errno != ENOTTY && errno != EINVAL))
+            fprintf(stderr, "warning: VIDIOC_S_STD %s failed: %s\n",
+                    ntsc_j ? "NTSC-J" : "NTSC", strerror(errno));
+    } else if (ntsc_j) {
+        fprintf(stderr, "video: requested NTSC-J (0 IRE setup)\n");
     }
 
     struct v4l2_format fmt;
@@ -633,7 +660,6 @@ static int video_open(struct video_state *v, const struct config *cfg)
     fmt.fmt.pix.width = (unsigned)cfg->width;
     fmt.fmt.pix.height = (unsigned)cfg->height;
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-    bool analog = strcmp((char *)cap.driver, "cx231xx") == 0;
     if (!analog) {
         struct v4l2_fmtdesc desc = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
         while (xioctl(v->fd, VIDIOC_ENUM_FMT, &desc) == 0) {
@@ -671,6 +697,20 @@ static int video_open(struct video_state *v, const struct config *cfg)
     v->bytes_per_line = (int)fmt.fmt.pix.bytesperline;
     if (v->bytes_per_line < v->width * 2)
         v->bytes_per_line = v->width * 2;
+
+    v->remap_luma = analog && v->pixel_format == V4L2_PIX_FMT_YUYV &&
+                    cfg->luma_black != VIDEO_BLACK;
+    if (v->remap_luma) {
+        int black = (int)cfg->luma_black;
+        int span = VIDEO_WHITE - black;
+        for (int y = 0; y < (int)ARRAY_LEN(v->luma_map); y++) {
+            int mapped = ((y - black) * (VIDEO_WHITE - VIDEO_BLACK) +
+                          VIDEO_BLACK * span + span / 2) / span;
+            v->luma_map[y] = (uint8_t)SDL_clamp(mapped, 0, 255);
+        }
+        fprintf(stderr, "video: preview luma remap, black %d -> %d, white %d\n",
+                black, VIDEO_BLACK, VIDEO_WHITE);
+    }
 
     struct v4l2_streamparm parm;
     memset(&parm, 0, sizeof(parm));
@@ -991,16 +1031,31 @@ static int render_field(SDL_Renderer *renderer, SDL_Texture *texture,
         if (result != 0)
             return -1;
     } else {
-        if (video->progressive) {
-            if (SDL_UpdateTexture(texture, NULL, src, video->bytes_per_line) != 0)
-                return -1;
-            record_submit(src, video->bytes_per_line, video->height, AV_PIX_FMT_YUYV422, 0, now_ns());
-        } else {
+        int pitch = video->bytes_per_line;
+        if (!video->progressive) {
             bob_deinterlace_yuyv_field(src, video->bytes_per_line, scratch, video->width,
                                       video->height, field, mode);
-            if (SDL_UpdateTexture(texture, NULL, scratch, video->width * 2) != 0)
+            src = scratch;
+            pitch = video->width * 2;
+        }
+        if (video->remap_luma) {
+            /* Recording copies the original frame. Remap just the preview's Y bytes. */
+            record_submit(src, pitch, video->height, AV_PIX_FMT_YUYV422, 0, now_ns());
+            int row_bytes = video->width * 2;
+            for (int row = 0; row < video->height; row++) {
+                const uint8_t *input = src + (size_t)row * pitch;
+                uint8_t *output = scratch + (size_t)row * row_bytes;
+                if (input != output)
+                    memcpy(output, input, (size_t)row_bytes);
+                for (int x = 0; x < row_bytes; x += 2)
+                    output[x] = video->luma_map[output[x]];
+            }
+            if (SDL_UpdateTexture(texture, NULL, scratch, row_bytes) != 0)
                 return -1;
-            record_submit(scratch, video->width * 2, video->height, AV_PIX_FMT_YUYV422, 0, now_ns());
+        } else {
+            if (SDL_UpdateTexture(texture, NULL, src, pitch) != 0)
+                return -1;
+            record_submit(src, pitch, video->height, AV_PIX_FMT_YUYV422, 0, now_ns());
         }
     }
 
@@ -1499,6 +1554,7 @@ int main(int argc, char **argv)
         .fps_den = 1001,
         .first_field = 0,
         .deinterlace_mode = DEINTERLACE_AUTO,
+        .luma_black = VIDEO_BLACK,
         .display_aspect = 4.0 / 3.0,
         .window_scale = 1.5,
         .fullscreen = false,

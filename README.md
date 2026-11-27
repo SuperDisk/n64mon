@@ -37,6 +37,7 @@ Useful options:
 
 ```sh
 ./n64mon --help
+./n64mon --ntsc-j
 ./n64mon --no-audio
 ./n64mon --deinterlace 480i
 ./n64mon --deinterlace 240p
@@ -52,6 +53,12 @@ input lag. Deinterlacing defaults to auto-detecting the field layout. `240p`
 mode uses phase-stable bob deinterlacing by expanding both fields onto the same
 output line grid. `480i` mode preserves each field's captured line parity, which
 avoids a one-scanline bounce on true interlaced material.
+
+Use `--ntsc-j` to request the Elgato's Japanese NTSC mode (0 IRE black).
+If the capture still maps reference black to the wrong Y code, use
+`--luma-black N` with the measured black code. This maps the preview's
+black to 16 and keeps white at 235. The default is 16 and disables the
+remap. HDMI and recorded video do not use this preview adjustment.
 
 ## Choosing a capture source
 
