@@ -68,8 +68,10 @@ or press Escape to dismiss it. A failed switch leaves the previous source active
 The Elgato remains the default; source selection lasts for the current run.
 
 The MacroSilicon MS2109 HDMI card appears as **HDMI - MacroSilicon USB Video**.
-It uses 1920x1080 MJPEG at a requested 60 fps, a 16:9 display, progressive frames,
-and its PipeWire audio input. Actual frame delivery depends on the card and signal.
+It uses 1280x720 MJPEG at 60 fps, a 16:9 display, progressive frames, and its
+PipeWire audio input. The card also advertises 1920x1080 at 60 fps, but in that
+mode it sends an empty buffer every other frame, so it really delivers 30 fps;
+`--width 1920 --height 1080` selects it anyway.
 The Elgato keeps the existing composite capture and deinterlacing settings.
 Other V4L2 capture devices are listed too, with video-only 1280x720 presets.
 Metadata-only device nodes are excluded.

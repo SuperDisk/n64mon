@@ -122,8 +122,10 @@ static struct config source_config(const struct source_item *item, const struct 
     struct config next = *original;
     next.video_dev = item->path;
     if (!item->analog) {
-        next.width = item->hdmi ? 1920 : 1280;
-        next.height = item->hdmi ? 1080 : 720;
+        /* The MS2109 advertises 1080p60 but fills only every other buffer
+         * there (30 real fps); 720p is the largest mode with a true 60. */
+        next.width = 1280;
+        next.height = 720;
         next.fps_num = 60; next.fps_den = 1;
         next.display_aspect = (double)next.width / next.height;
         /* Cards without a known audio endpoint remain video-only. */
