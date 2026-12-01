@@ -134,10 +134,10 @@ static int record_audio(const int16_t *samples, int count, uint64_t timestamp)
         int n = rec.af->nb_samples - rec.audio_fill;
         bool pad = silence > 0;
         if (n > (pad ? silence : count)) n = pad ? silence : count;
-        for (unsigned c = 0; c < rec.channels; c++) {
-            float *out = (float *)rec.af->extended_data[c] + rec.audio_fill;
-            for (int i = 0; i < n; i++) out[i] = pad ? 0 : samples[(size_t)i * rec.channels + c] / 32768.0f;
-        }
+        int16_t *out = (int16_t *)rec.af->data[0] + (size_t)rec.audio_fill * rec.channels;
+        size_t bytes = (size_t)n * rec.channels * sizeof(int16_t);
+        if (pad) memset(out, 0, bytes);
+        else memcpy(out, samples, bytes);
         rec.audio_fill += n;
         if (pad) silence -= n;
         else { count -= n; samples += (size_t)n * rec.channels; }
@@ -209,9 +209,8 @@ static void *record_worker(void *unused)
     }
     if (rec.audio && rec.audio_fill) {
         if (av_frame_make_writable(rec.af) >= 0) {
-            for (unsigned c = 0; c < rec.channels; c++)
-                memset((float *)rec.af->extended_data[c] + rec.audio_fill, 0,
-                       (rec.af->nb_samples - rec.audio_fill) * sizeof(float));
+            memset((int16_t *)rec.af->data[0] + (size_t)rec.audio_fill * rec.channels, 0,
+                   (size_t)(rec.af->nb_samples - rec.audio_fill) * rec.channels * sizeof(int16_t));
             int result = record_audio_frame();
             if (result < 0) record_error("Finishing audio", result);
         }
@@ -220,7 +219,7 @@ static void *record_worker(void *unused)
     if (result < 0) record_error("Finishing video", result);
     if (rec.audio && (result = record_encode(rec.audio, rec.as, NULL)) < 0)
         record_error("Finishing audio", result);
-    if ((result = av_write_trailer(rec.mux)) < 0) record_error("Closing MP4", result);
+    if ((result = av_write_trailer(rec.mux)) < 0) record_error("Closing recording", result);
     return NULL;
 }
 
@@ -262,6 +261,11 @@ static int record_start(const struct config *cfg, const struct video_state *vide
     rec.audio_fill = 0; rec.audio_samples = 0; rec.video_pts = -1;
     rec.rate = cfg->audio_rate; rec.channels = cfg->audio_channels;
     if (rec.channels > 2) { snprintf(rec.error, sizeof(rec.error), "Recording supports mono or stereo audio."); return -1; }
+    if (!cfg->no_audio && rec.rate != 48000 && rec.rate != 24000 && rec.rate != 16000 &&
+        rec.rate != 12000 && rec.rate != 8000) {
+        snprintf(rec.error, sizeof(rec.error), "Opus recording needs a 48000, 24000, 16000, 12000 or 8000 Hz audio rate.");
+        return -1;
+    }
     char directory[PATH_MAX];
     const char *home = getenv("HOME");
     if (!home || snprintf(directory, sizeof(directory), "%s/Videos", home) >= (int)sizeof(directory)) {
@@ -275,15 +279,16 @@ static int record_start(const struct config *cfg, const struct video_state *vide
     char name[80]; strftime(name, sizeof(name), "n64-%Y-%m-%d_%H%M%S", &local);
     int fd = -1;
     for (int suffix = 0; suffix < 10000; suffix++) {
-        if (snprintf(rec.path, sizeof(rec.path), "%s/%s-%03d.mp4", directory, name, suffix) >= (int)sizeof(rec.path)) break;
+        if (snprintf(rec.path, sizeof(rec.path), "%s/%s-%03d.mkv", directory, name, suffix) >= (int)sizeof(rec.path)) break;
         fd = open(rec.path, O_CREAT | O_EXCL | O_WRONLY, 0644);
         if (fd >= 0 || errno != EEXIST) break;
     }
     if (fd < 0) { snprintf(rec.error, sizeof(rec.error), "Could not create recording: %s", strerror(errno)); return -1; }
     close(fd);
-    int result = avformat_alloc_output_context2(&rec.mux, NULL, "mp4", rec.path);
+    int result = avformat_alloc_output_context2(&rec.mux, NULL, "matroska", rec.path);
     if (result < 0) goto fail;
-    const AVCodec *encoder = avcodec_find_encoder_by_name("libx264");
+    setenv("SVT_LOG", "1", 0); /* errors only; SVT-AV1 otherwise prints a banner per recording */
+    const AVCodec *encoder = avcodec_find_encoder_by_name("libsvtav1");
     if (!encoder) { result = AVERROR_ENCODER_NOT_FOUND; goto fail; }
     rec.video = avcodec_alloc_context3(encoder);
     rec.vs = avformat_new_stream(rec.mux, NULL);
@@ -294,8 +299,9 @@ static int record_start(const struct config *cfg, const struct video_state *vide
     rec.video->framerate = (AVRational){cfg->fps_num * (video->progressive ? 1 : 2), cfg->fps_den};
     rec.video->sample_aspect_ratio = av_d2q(cfg->display_aspect * video->height / video->width, 10000);
     rec.video->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    av_opt_set(rec.video->priv_data, "preset", "ultrafast", 0);
-    av_opt_set(rec.video->priv_data, "crf", "20", 0);
+    /* Preset 12 encodes 720p at several hundred fps, far ahead of the capture rate. */
+    av_opt_set_int(rec.video->priv_data, "preset", 12, 0);
+    av_opt_set_int(rec.video->priv_data, "crf", 26, 0);
     rec.video->gop_size = 120;
     rec.video->thread_count = 4;
     if ((result = avcodec_open2(rec.video, encoder, NULL)) < 0) goto fail;
@@ -307,13 +313,13 @@ static int record_start(const struct config *cfg, const struct video_state *vide
     rec.vf->format = rec.video->pix_fmt; rec.vf->width = video->width; rec.vf->height = video->height;
     if ((result = av_frame_get_buffer(rec.vf, 32)) < 0) goto fail;
     if (!cfg->no_audio) {
-        encoder = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        encoder = avcodec_find_encoder_by_name("libopus");
         if (!encoder) { result = AVERROR_ENCODER_NOT_FOUND; goto fail; }
         rec.audio = avcodec_alloc_context3(encoder); rec.as = avformat_new_stream(rec.mux, NULL);
         if (!rec.audio || !rec.as) { result = AVERROR(ENOMEM); goto fail; }
         rec.audio->sample_rate = rec.rate;
         av_channel_layout_default(&rec.audio->ch_layout, rec.channels);
-        rec.audio->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        rec.audio->sample_fmt = AV_SAMPLE_FMT_S16;
         rec.audio->time_base = (AVRational){1, rec.rate}; rec.audio->bit_rate = 192000;
         rec.audio->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         if ((result = avcodec_open2(rec.audio, encoder, NULL)) < 0) goto fail;
@@ -337,10 +343,7 @@ static int record_start(const struct config *cfg, const struct video_state *vide
         }
     }
     if ((result = avio_open(&rec.mux->pb, rec.path, AVIO_FLAG_WRITE)) < 0) goto fail;
-    AVDictionary *options = NULL;
-    av_dict_set(&options, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
-    result = avformat_write_header(rec.mux, &options); av_dict_free(&options);
-    if (result < 0) goto fail;
+    if ((result = avformat_write_header(rec.mux, NULL)) < 0) goto fail;
     rec.start = now_ns();
     result = pthread_create(&rec.thread, NULL, record_worker, NULL);
     if (result) { result = AVERROR(result); goto fail; }
